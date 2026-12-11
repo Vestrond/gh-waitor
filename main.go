@@ -33,6 +33,7 @@ Usage:
                                           any n of the listed users; or, when n is larger than
                                           the list, all of them plus others up to n approvals
   gh-waitor <pr> --merged                 wait until the PR is merged
+  gh-waitor <pr> --merged --dequeued      ...or until it is removed from the merge queue
   gh-waitor <pr> --ready                  wait for checks and the review decision together
   gh-waitor <pr> --threads                wait for a new comment in an unresolved review thread
 
@@ -108,10 +109,14 @@ Flags:
 
  merge:
   --merged               wait until the PR is merged; ends early if it is closed without merging
+  --dequeued             with --merged (implied): also end (exit 1) when the PR is removed from the
+                         merge queue without being merged, printing GitHub's reason. Only a removal
+                         that happens after gh-waitor started counts; --since <dur|time> also counts
+                         one from that far back. A PR that is not in a queue yet is simply waited for
 
 Exit codes:
   0    checks passed / comment arrived / approved / merged / ready
-  1    checks failed / changes requested / closed without merging
+  1    checks failed / changes requested / closed without merging / removed from the merge queue
   2    usage or API error
   3    nothing to wait for (no checks appeared, the job does not exist, or the PR was
        closed or merged while waiting for a review)
@@ -158,21 +163,21 @@ func parseDur(s string) (time.Duration, error) {
 }
 
 type options struct {
-	logLines                                                                               int
-	noLogs                                                                                 bool
-	approvals                                                                              int      // --approvals
-	approvers                                                                              []string // --approve-from, normalised
-	approveFrom                                                                            string
-	repo, commentFrom, threadFrom, reviewFrom, since, sha, job                             string
-	timeout, interval, settle, grace, warmup, throttle                                     durFlag
-	review, merged, ready, threads, notSelf, noThreads, all, raw, failFast, jsonOut, quiet bool
+	logLines                                                                                         int
+	noLogs                                                                                           bool
+	approvals                                                                                        int      // --approvals
+	approvers                                                                                        []string // --approve-from, normalised
+	approveFrom                                                                                      string
+	repo, commentFrom, threadFrom, reviewFrom, since, sha, job                                       string
+	timeout, interval, settle, grace, warmup, throttle                                               durFlag
+	review, merged, dequeued, ready, threads, notSelf, noThreads, all, raw, failFast, jsonOut, quiet bool
 }
 
 type result struct {
 	PR  string `json:"pr"`
 	URL string `json:"url"`
 	// passed | failed | no_checks | job_not_found | commented | approved |
-	// changes_requested | thread_comment | ready | merged | closed | timeout
+	// changes_requested | thread_comment | ready | merged | closed | dequeued | timeout
 	Status         string  `json:"status"`
 	ReviewDecision string  `json:"review_decision,omitempty"` // GitHub's own verdict, when the branch has a review rule
 	MergeCommit    string  `json:"merge_commit,omitempty"`
@@ -206,6 +211,7 @@ func run(args []string) int {
 	fs.IntVar(&o.approvals, "approvals", 0, "")
 	fs.StringVar(&o.approveFrom, "approve-from", "", "")
 	fs.BoolVar(&o.merged, "merged", false, "")
+	fs.BoolVar(&o.dequeued, "dequeued", false, "")
 	fs.BoolVar(&o.ready, "ready", false, "")
 	fs.BoolVar(&o.all, "all", false, "")
 	fs.BoolVar(&o.raw, "raw", false, "")
@@ -321,14 +327,17 @@ func run(args []string) int {
 	case approvalMode && reviewFromSet:
 		return fail("--review-from cannot be combined with --approvals or --approve-from")
 	}
+	o.merged = o.merged || o.dequeued
 	reviewMode := (o.review || reviewFromSet || approvalMode) && !o.ready // review only
 	switch {
 	case o.ready && (o.merged || commentMode || o.review):
 		return fail("--ready already waits for checks and the review; it cannot be combined with --review, --merged or --comment-from")
 	case o.merged && (reviewMode || commentMode || o.job != ""):
 		return fail("--merged cannot be combined with a job name, --comment-from or --review; run them as two commands")
-	case o.merged && (o.throttle != 0 || o.since != "" || o.sha != "" || o.failFast):
-		return fail("--throttle, --since, --sha and --fail-fast do not apply with --merged")
+	case o.merged && (o.throttle != 0 || o.sha != "" || o.failFast):
+		return fail("--throttle, --sha and --fail-fast do not apply with --merged")
+	case o.merged && !o.dequeued && o.since != "":
+		return fail("--since applies with --merged only together with --dequeued")
 	case reviewFromSet && newAuthorMatcher(o.reviewFrom).empty():
 		return fail("--review-from needs a login (or * for anyone)")
 	case reviewMode && (commentMode || o.job != ""):
@@ -339,8 +348,8 @@ func run(args []string) int {
 		return fail("--comment-from / --thread-from needs a login (or * for anyone)")
 	case commentMode && o.job != "":
 		return fail("a job name and --comment-from / --threads cannot be combined; run them as two commands")
-	case !commentMode && !reviewMode && !o.ready && (o.throttle != 0 || o.since != ""):
-		return fail("--throttle and --since only apply with --comment-from, --review or --ready")
+	case !commentMode && !reviewMode && !o.ready && !o.dequeued && (o.throttle != 0 || o.since != ""):
+		return fail("--throttle and --since only apply with --comment-from, --review, --ready or --dequeued")
 	case commentMode && (o.sha != "" || o.failFast):
 		return fail("--sha and --fail-fast only apply when waiting for checks")
 	case o.interval < durFlag(time.Second):
@@ -388,7 +397,7 @@ func run(args []string) int {
 	res := result{PR: pr.String(), URL: pr.WebURL()}
 	var step func(context.Context) (bool, time.Duration, error)
 	if o.merged {
-		step = mergeStep(gh, pr, &res, progress)
+		step = mergeStep(gh, pr, o.dequeued, since, &res, progress)
 	} else if o.ready {
 		step = readyStep(gh, pr, o, since, &res, progress)
 	} else if reviewMode {
@@ -426,7 +435,7 @@ func run(args []string) int {
 	switch res.Status {
 	case "passed", "commented", "approved", "merged", "ready":
 		return exitOK
-	case "failed", "changes_requested", "thread_comment":
+	case "failed", "changes_requested", "thread_comment", "dequeued":
 		return exitFailed
 	case "closed":
 		if o.merged {
@@ -670,18 +679,88 @@ func commentStep(gh *client, pr prRef, o options, since time.Time, res *result, 
 	}
 }
 
+// mergeQuery's %s is queueFields with --dequeued and empty without, so that
+// plain --merged keeps working on servers that have no merge queue.
 const mergeQuery = `
 query($owner:String!,$repo:String!,$number:Int!){
   repository(owner:$owner,name:$repo){
     pullRequest(number:$number){
       state headRefOid baseRefName mergedAt mergeStateStatus
-      mergedBy{login} mergeCommit{oid} autoMergeRequest{enabledAt}
+      mergedBy{login} mergeCommit{oid} autoMergeRequest{enabledAt}%s
     }
   }
 }`
 
-func mergeStep(gh *client, pr prRef, res *result, progress func(string, ...any)) func(context.Context) (bool, time.Duration, error) {
+const queueFields = `
+      mergeQueueEntry{position state}
+      timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){
+        nodes{
+          __typename
+          ... on AddedToMergeQueueEvent{id}
+          ... on RemovedFromMergeQueueEvent{id reason createdAt actor{login}}
+        }
+      }`
+
+// queueEvent is the PR's latest "added to" or "removed from the merge queue"
+// timeline event.
+type queueEvent struct {
+	Typename  string `json:"__typename"`
+	ID        string
+	Reason    string
+	CreatedAt time.Time
+	Actor     *authorNode
+}
+
+// dequeueWatch decides when a PR has been removed from the merge queue for
+// good. A removal counts when it is the PR's latest queue event, it is newer
+// than the start of the wait (or than --since), and the PR is still out of the
+// queue on the following poll.
+type dequeueWatch struct {
+	since    time.Time // zero: only removals that appear after the first poll
+	primed   bool
+	baseline string // the latest queue event on the first poll
+	pending  string // a removal seen once, to be confirmed by the next poll
+}
+
+func (w *dequeueWatch) observe(inQueue bool, last *queueEvent) *queueEvent {
+	if !w.primed {
+		w.primed = true
+		if w.since.IsZero() && last != nil {
+			w.baseline = last.ID
+		}
+	}
+	switch {
+	case inQueue, last == nil, last.Typename != "RemovedFromMergeQueueEvent", last.ID == w.baseline,
+		!w.since.IsZero() && last.CreatedAt.Before(w.since), mergeRemoval(last.Reason):
+		w.pending = ""
+		return nil
+	case w.pending != last.ID:
+		// GitHub also takes a PR out of the queue when it merges it, a moment
+		// before the PR reads as merged. One more poll tells the two apart.
+		w.pending = last.ID
+		return nil
+	}
+	return last
+}
+
+// mergeRemoval reports whether a removal reason says the PR left the queue
+// because it was merged. GitHub's reasons are tokens such as "merged",
+// "failed_checks" and "manual".
+func mergeRemoval(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "merged", "merge", "already_merged":
+		return true
+	}
+	return false
+}
+
+func mergeStep(gh *client, pr prRef, dequeued bool, since time.Time, res *result, progress func(string, ...any)) func(context.Context) (bool, time.Duration, error) {
 	lastLine := ""
+	query := fmt.Sprintf(mergeQuery, "")
+	if dequeued {
+		query = fmt.Sprintf(mergeQuery, queueFields)
+	}
+	watch := dequeueWatch{since: since}
 	return func(ctx context.Context) (bool, time.Duration, error) {
 		var resp struct {
 			Repository struct {
@@ -691,11 +770,16 @@ func mergeStep(gh *client, pr prRef, res *result, progress func(string, ...any))
 					MergedBy                                         *authorNode
 					MergeCommit                                      *struct{ Oid string }
 					AutoMergeRequest                                 *struct{ EnabledAt *time.Time }
+					MergeQueueEntry                                  *struct {
+						Position int
+						State    string
+					}
+					TimelineItems struct{ Nodes []*queueEvent }
 				}
 			}
 		}
 		vars := map[string]any{"owner": pr.Owner, "repo": pr.Repo, "number": pr.Number}
-		if err := gh.graphql(ctx, mergeQuery, vars, &resp); err != nil {
+		if err := gh.graphql(ctx, query, vars, &resp); err != nil {
 			return false, 0, err
 		}
 		p := resp.Repository.PullRequest
@@ -726,6 +810,30 @@ func mergeStep(gh *client, pr prRef, res *result, progress func(string, ...any))
 		line := "waiting for the merge; GitHub merge state: " + strings.ToLower(p.MergeStateStatus)
 		if p.AutoMergeRequest != nil {
 			line += ", auto-merge is on"
+		}
+		if dequeued {
+			var last *queueEvent
+			if n := p.TimelineItems.Nodes; len(n) > 0 {
+				last = n[len(n)-1]
+			}
+			if ev := watch.observe(p.MergeQueueEntry != nil, last); ev != nil {
+				res.Status = "dequeued"
+				res.Message = "removed from the merge queue"
+				if ev.Actor != nil && ev.Actor.Login != "" {
+					res.Message += " by " + clean(ev.Actor.Login, false)
+				}
+				res.Message += " at " + ev.CreatedAt.UTC().Format(time.RFC3339)
+				if r := strings.TrimSpace(clean(ev.Reason, false)); r != "" {
+					res.Message += ": " + r
+				}
+				return true, 0, nil
+			}
+			if q := p.MergeQueueEntry; q != nil {
+				line += fmt.Sprintf("; in the merge queue at position %d (%s)", q.Position,
+					strings.ReplaceAll(strings.ToLower(q.State), "_", " "))
+			} else {
+				line += "; not in the merge queue"
+			}
 		}
 		res.Message = line
 		if line != lastLine {

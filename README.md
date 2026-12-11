@@ -15,6 +15,7 @@ gh-waitor <pr> --approve-from=alice,bob               # alice and bob both appro
 gh-waitor <pr> --approvals=2 --approve-from=a,b,c,d   # any two of these four approved
 gh-waitor <pr> --approvals=3 --approve-from=a,b       # a and b, plus one more reviewer
 gh-waitor <pr> --merged                               # the PR is merged
+gh-waitor <pr> --merged --dequeued                    # ...or it was removed from the merge queue
 gh-waitor <pr> --ready                                # checks passed and PR approved
 gh-waitor <pr> --threads --throttle=60                # new comment in an unresolved review thread
 ```
@@ -149,12 +150,22 @@ merge state (blocked, behind, clean, ...) and whether auto-merge is on. Merges
 can take a long time; the default `--timeout` of 24h covers most, and
 `--timeout 0` waits forever.
 
+Add `--dequeued` on a repository with a merge queue: the wait then also ends,
+with exit 1 and status `dequeued`, when the PR is removed from the queue without
+being merged (failed queue checks, a conflict, someone took it out), and prints
+who removed it and GitHub's reason. Only a removal that happens after gh-waitor
+started counts, so it is safe to start before the PR is queued; `--since 10m`
+also counts one from that far back, for when the PR may have been kicked out
+before the command started. The removal is reported one poll after it is first
+seen, because GitHub also takes a PR out of the queue a moment before marking it
+merged. While waiting, progress lines show the queue position.
+
 ## Exit codes
 
 | Code | Meaning |
 | ---- | ------- |
 | 0 | checks passed / comment arrived / approved / merged / ready |
-| 1 | checks failed / changes requested / new thread comment (`--ready`) / closed without merging |
+| 1 | checks failed / changes requested / new thread comment (`--ready`) / closed without merging / removed from the merge queue (`--dequeued`) |
 | 2 | usage or API error |
 | 3 | nothing to wait for: no checks appeared within `--grace`, or the job does not exist |
 | 124 | `--timeout` (default 24h) reached; the last seen state is still printed |

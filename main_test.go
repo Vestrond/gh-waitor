@@ -401,3 +401,51 @@ func TestDedupeKeepsLatestAttempt(t *testing.T) {
 		t.Errorf("dedupe = %+v", got)
 	}
 }
+
+func TestDequeueWatch(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	added := &queueEvent{Typename: "AddedToMergeQueueEvent", ID: "a1"}
+	removed := func(id, reason string, at time.Time) *queueEvent {
+		return &queueEvent{Typename: "RemovedFromMergeQueueEvent", ID: id, Reason: reason, CreatedAt: at}
+	}
+	type obs struct {
+		inQueue bool
+		last    *queueEvent
+		want    bool
+	}
+	old, kicked := removed("r0", "failed_checks", t0.Add(-time.Hour)), removed("r1", "failed_checks", t0)
+	for name, tc := range map[string]struct {
+		since time.Time
+		seq   []obs
+	}{
+		"kicked while waiting, confirmed on the next poll": {seq: []obs{
+			{true, added, false}, {false, kicked, false}, {false, kicked, true}}},
+		"added and kicked between two polls": {seq: []obs{
+			{false, nil, false}, {false, kicked, false}, {false, kicked, true}}},
+		"a removal from before the start does not count": {seq: []obs{
+			{false, old, false}, {false, old, false}, {false, old, false}}},
+		"...but a second one does": {seq: []obs{
+			{false, old, false}, {true, added, false}, {false, kicked, false}, {false, kicked, true}}},
+		"--since reaches back to an earlier removal": {since: t0.Add(-2 * time.Hour), seq: []obs{
+			{false, old, false}, {false, old, true}}},
+		"--since later than the removal": {since: t0.Add(-time.Minute), seq: []obs{
+			{false, old, false}, {false, old, false}}},
+		"re-queued before the confirming poll": {seq: []obs{
+			{true, added, false}, {false, kicked, false}, {true, added, false}, {true, added, false}}},
+		"removed because it was merged": {seq: []obs{
+			{true, added, false}, {false, removed("r2", "merged", t0), false}, {false, removed("r2", "merged", t0), false}}},
+	} {
+		w := dequeueWatch{since: tc.since}
+		for i, o := range tc.seq {
+			if got := w.observe(o.inQueue, o.last) != nil; got != o.want {
+				t.Errorf("%s: poll %d: dequeued = %v, want %v", name, i+1, got, o.want)
+			}
+		}
+	}
+	for reason, want := range map[string]bool{"merged": true, "MERGE": true, "already_merged": true, "merge_conflict": false,
+		"queue_cleared": false, "manual": false, "": false, "failed_checks": false} {
+		if got := mergeRemoval(reason); got != want {
+			t.Errorf("mergeRemoval(%q) = %v, want %v", reason, got, want)
+		}
+	}
+}
